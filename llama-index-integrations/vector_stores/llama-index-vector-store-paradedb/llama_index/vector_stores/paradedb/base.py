@@ -214,6 +214,12 @@ class ParadeDBVectorStore(PGVectorStore, BaseModel):
             customize_query_fn=customize_query_fn,
         )
         
+        # PGVectorStore.__init__ re-validates the model without the
+        # ParadeDB-specific ``use_bm25`` field, which would otherwise be reset
+        # to its default value. Restore the requested value before deciding
+        # whether to build the BM25 table model.
+        self.use_bm25 = use_bm25
+
         # Override table model if using BM25
         if self.use_bm25:
             from sqlalchemy.orm import declarative_base
