@@ -213,7 +213,12 @@ class ParadeDBVectorStore(PGVectorStore, BaseModel):
             indexed_metadata_keys=indexed_metadata_keys,
             customize_query_fn=customize_query_fn,
         )
-        
+
+        # The parent constructor re-initialises the pydantic model and would
+        # otherwise reset ``use_bm25`` to its default (True).  Preserve the
+        # value explicitly passed to this constructor.
+        self.use_bm25 = use_bm25
+
         # Override table model if using BM25
         if self.use_bm25:
             from sqlalchemy.orm import declarative_base
