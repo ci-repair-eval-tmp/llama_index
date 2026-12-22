@@ -37,6 +37,11 @@ dependencies = [
     "llama-index-vector-stores-postgres>=0.7.0,<1.0.0",
 ]
 
+[tool.coverage.run]
+# `diff-cover` is used in CI to enforce a minimum coverage of the changed
+# lines; test modules are not part of the shipped package and are excluded.
+omit = ["tests/*"]
+
 [tool.codespell]
 check-filenames = true
 check-hidden = true

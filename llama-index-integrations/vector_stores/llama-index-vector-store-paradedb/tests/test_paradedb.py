@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import asyncio
-from typing import Any, Dict, Generator, List, Union
+from collections import namedtuple
+from typing import Any, Dict, Generator, List, Optional, Union
 
 import pytest
 from llama_index.core.schema import (
@@ -8,11 +11,15 @@ from llama_index.core.schema import (
     TextNode,
 )
 from llama_index.core.vector_stores.types import (
+    MetadataFilter,
+    MetadataFilters,
     VectorStoreQuery,
     VectorStoreQueryMode,
 )
 from llama_index.vector_stores.paradedb import ParadeDBVectorStore
+from llama_index.vector_stores.paradedb.base import get_bm25_data_model
 from llama_index.vector_stores.postgres.base import PGVectorStore
+from sqlalchemy.orm import declarative_base
 
 PARAMS: Dict[str, Union[str, int]] = {
     "host": "localhost",
@@ -546,3 +553,488 @@ async def test_bm25_vs_tsvector_different_results(
     
     await pg_tsvector.close()
     await pg_bm25.close()
+
+
+# ---------------------------------------------------------------------------
+# Unit tests
+#
+# The tests below exercise the ParadeDB specific logic without requiring a
+# running ParadeDB instance, so they also run in CI.
+# ---------------------------------------------------------------------------
+
+
+# Row returned by the (faked) SQLAlchemy session, mirroring the columns
+# selected by the BM25 sparse query.
+FakeRow = namedtuple(
+    "FakeRow", ["id", "node_id", "text", "metadata_", "rank", "extra"]
+)
+
+
+class FakeResult:
+    """Minimal stand-in for a SQLAlchemy ``Result``."""
+
+    def __init__(self, rows: List[Any]) -> None:
+        self.rows = rows
+
+    def all(self) -> List[Any]:
+        return list(self.rows)
+
+    def fetchone(self) -> Any:
+        return self.rows[0] if self.rows else None
+
+
+class FakeSession:
+    """Minimal stand-in for a SQLAlchemy ``Session`` that records statements."""
+
+    def __init__(
+        self,
+        rows: Optional[List[Any]] = None,
+        error: Optional[Exception] = None,
+        error_after: int = 0,
+    ) -> None:
+        self.rows = rows or []
+        self.error = error
+        self.error_after = error_after
+        self.statements: List[Any] = []
+        self.committed = False
+        self.rolled_back = False
+
+    def __enter__(self) -> "FakeSession":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+    def begin(self) -> "FakeSession":
+        return self
+
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> FakeResult:
+        if self.error is not None and len(self.statements) >= self.error_after:
+            raise self.error
+        self.statements.append(statement)
+        return FakeResult(self.rows)
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+    def close_all(self) -> None:
+        pass
+
+
+class FakeAsyncSession:
+    """Minimal stand-in for a SQLAlchemy ``AsyncSession``."""
+
+    def __init__(
+        self,
+        rows: Optional[List[Any]] = None,
+        error: Optional[Exception] = None,
+        error_after: int = 0,
+    ) -> None:
+        self.rows = rows or []
+        self.error = error
+        self.error_after = error_after
+        self.statements: List[Any] = []
+
+    async def __aenter__(self) -> "FakeAsyncSession":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+    def begin(self) -> "FakeAsyncSession":
+        return self
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> FakeResult:
+        if self.error is not None and len(self.statements) >= self.error_after:
+            raise self.error
+        self.statements.append(statement)
+        return FakeResult(self.rows)
+
+    async def commit(self) -> None:
+        pass
+
+    async def rollback(self) -> None:
+        pass
+
+
+def make_store(**kwargs: Any) -> ParadeDBVectorStore:
+    """Build a ParadeDBVectorStore without connecting to a database."""
+    params: Dict[str, Any] = dict(PARAMS)
+    params.update(
+        table_name=TEST_TABLE_NAME,
+        schema_name=TEST_SCHEMA_NAME,
+        hybrid_search=True,
+        use_bm25=True,
+        embed_dim=TEST_EMBED_DIM,
+    )
+    params.update(kwargs)
+    params.setdefault("database", TEST_DB)
+    return ParadeDBVectorStore.from_params(**params)
+
+
+def fake_connect(session: Any, async_session: Optional[Any] = None) -> Any:
+    """Return a ``_connect`` replacement that installs the fake sessions."""
+
+    def _connect(self: Any) -> None:
+        self._session = lambda: session
+        self._async_session = lambda: async_session or FakeAsyncSession()
+
+    return _connect
+
+
+def raise_boom(self: Any) -> None:
+    """Raise the error used by the failure path tests."""
+    raise RuntimeError("boom")
+
+
+def test_get_bm25_data_model() -> None:
+    """The BM25 data model has the expected table, columns and indexes."""
+    model = get_bm25_data_model(
+        declarative_base(),
+        TEST_TABLE_NAME,
+        TEST_SCHEMA_NAME,
+        True,
+        "english",
+        False,
+        embed_dim=TEST_EMBED_DIM,
+    )
+
+    assert model.__tablename__ == f"data_{TEST_TABLE_NAME}"
+    assert model.__table__.schema == TEST_SCHEMA_NAME
+    assert set(model.__table__.columns.keys()) == {
+        "id",
+        "text",
+        "metadata_",
+        "node_id",
+        "embedding",
+    }
+    # BM25 tables do not need the generated tsvector column.
+    assert "text_search_tsv" not in model.__table__.columns
+    assert {index.name for index in model.__table__.indexes} == {
+        f"{TEST_TABLE_NAME}_idx_1"
+    }
+
+
+def test_get_bm25_data_model_with_metadata_indexes() -> None:
+    """Indexed metadata keys are reflected as btree indexes."""
+    model = get_bm25_data_model(
+        declarative_base(),
+        TEST_TABLE_NAME,
+        TEST_SCHEMA_NAME,
+        False,
+        "english",
+        False,
+        embed_dim=TEST_EMBED_DIM,
+        use_jsonb=True,
+        indexed_metadata_keys={("test_key", "text")},
+    )
+
+    assert f"{TEST_TABLE_NAME}_idx_test_key_text" in {
+        index.name for index in model.__table__.indexes
+    }
+
+
+def test_get_bm25_data_model_halfvec_embedding() -> None:
+    """The embedding column uses half precision vectors when requested."""
+    model = get_bm25_data_model(
+        declarative_base(),
+        TEST_TABLE_NAME,
+        TEST_SCHEMA_NAME,
+        False,
+        "english",
+        False,
+        embed_dim=TEST_EMBED_DIM,
+        use_halfvec=True,
+    )
+
+    assert "HALFVEC" in repr(model.__table__.columns["embedding"].type).upper()
+
+
+def test_get_bm25_data_model_rejects_unknown_metadata_type() -> None:
+    """Unknown indexed metadata types are rejected."""
+    with pytest.raises(ValueError):
+        get_bm25_data_model(
+            declarative_base(),
+            TEST_TABLE_NAME,
+            TEST_SCHEMA_NAME,
+            False,
+            "english",
+            False,
+            embed_dim=TEST_EMBED_DIM,
+            indexed_metadata_keys={("test_key", "not-a-pg-type")},
+        )
+
+
+def test_from_params() -> None:
+    """from_params wires up the connection strings and the BM25 table model."""
+    store = make_store()
+
+    assert store.connection_string == (
+        "postgresql+psycopg2://postgres:mark90@localhost:5432/test_vector_db"
+    )
+    assert store.async_connection_string == (
+        "postgresql+asyncpg://postgres:mark90@localhost:5432/test_vector_db"
+    )
+    assert store.table_name == TEST_TABLE_NAME
+    assert store.schema_name == TEST_SCHEMA_NAME
+    assert store.use_bm25 is True
+    assert store.hybrid_search is True
+    assert store.embed_dim == TEST_EMBED_DIM
+    assert store.class_name() == "ParadeDBVectorStore"
+    # nothing is connected until the store is initialized
+    assert store.client is None
+    assert store._table_class.__tablename__ == f"data_{TEST_TABLE_NAME}"
+    assert isinstance(store, PGVectorStore)
+
+
+def test_from_params_without_bm25_keeps_parent_table_model() -> None:
+    """Without BM25 the parent (ts_vector) table model is kept."""
+    store = make_store(use_bm25=False)
+
+    assert store.use_bm25 is False
+    assert store._table_class.__tablename__ == f"data_{TEST_TABLE_NAME}"
+    assert "text_search_tsv" in store._table_class.__table__.columns
+
+
+def test_build_sparse_query_uses_bm25() -> None:
+    """Sparse queries go through ParadeDB's BM25 scoring when enabled."""
+    store = make_store()
+
+    statement = store._build_sparse_query("who is the fox?", 2)
+
+    sql = str(statement)
+    assert "paradedb.score(id)" in sql
+    assert f"{TEST_SCHEMA_NAME}.data_{TEST_TABLE_NAME}" in sql
+    assert statement.compile().params == {"query": "who is the fox", "limit": 2}
+
+
+def test_build_sparse_query_sanitizes_special_characters() -> None:
+    """Special characters are stripped from the BM25 query string."""
+    store = make_store()
+
+    statement = store._build_sparse_query("   who' &..s | (the): <-> **fox**?!!!", 2)
+
+    query = statement.compile().params["query"]
+    assert "who" in query
+    assert "fox" in query
+    assert "?" not in query
+    assert "*" not in query
+
+
+def test_build_sparse_query_requires_query_str() -> None:
+    """A query string is mandatory for sparse queries."""
+    store = make_store()
+
+    with pytest.raises(ValueError):
+        store._build_sparse_query(None, 2)
+
+
+def test_build_sparse_query_with_metadata_filters() -> None:
+    """Metadata filters are accepted (logged as unsupported for BM25)."""
+    store = make_store()
+    filters = MetadataFilters(
+        filters=[MetadataFilter(key="test_key", value="test_value")]
+    )
+
+    statement = store._build_sparse_query("fox", 2, filters)
+
+    assert "paradedb.score(id)" in str(statement)
+
+
+def test_build_sparse_query_falls_back_to_tsvector() -> None:
+    """Without BM25 the parent ts_vector query is used."""
+    store = make_store(use_bm25=False)
+
+    statement = store._build_sparse_query("fox", 2)
+
+    assert "to_tsquery" in str(statement)
+
+
+def test_sparse_query_with_rank_uses_bm25() -> None:
+    """BM25 sparse results are converted to DBEmbeddingRows."""
+    store = make_store()
+    session = FakeSession(
+        rows=[FakeRow(1, "ccc", "The quick brown fox", {}, 0.75, "custom")]
+    )
+    store._session = lambda: session  # type: ignore[assignment]
+
+    results = store._sparse_query_with_rank("fox", limit=2)
+
+    assert [result.node_id for result in results] == ["ccc"]
+    assert results[0].text == "The quick brown fox"
+    assert results[0].similarity == 0.75
+    assert results[0].custom_fields == {"extra": "custom"}
+    assert len(session.statements) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_sparse_query_with_rank_uses_bm25() -> None:
+    """Async BM25 sparse results are converted to DBEmbeddingRows."""
+    store = make_store()
+    session = FakeAsyncSession(
+        rows=[
+            FakeRow(1, "ccc", "The quick brown fox", {}, 0.75, "custom"),
+            FakeRow(2, "ddd", "The fox and the hound", {}, 0.5, "other"),
+        ]
+    )
+    store._async_session = lambda: session  # type: ignore[assignment]
+
+    results = await store._async_sparse_query_with_rank("fox", limit=2)
+
+    assert [result.node_id for result in results] == ["ccc", "ddd"]
+    assert results[1].similarity == 0.5
+    assert results[1].custom_fields == {"extra": "other"}
+    assert len(session.statements) == 1
+
+
+def test_sparse_query_with_rank_falls_back_to_tsvector() -> None:
+    """Without BM25 the parent ts_vector sparse query is used."""
+    store = make_store(use_bm25=False)
+    session = FakeSession(
+        rows=[FakeRow(1, "aaa", "lorem ipsum", {}, 0.25, "custom")]
+    )
+    store._session = lambda: session  # type: ignore[assignment]
+
+    results = store._sparse_query_with_rank("lorem", limit=2)
+
+    assert [result.node_id for result in results] == ["aaa"]
+    assert results[0].similarity == 0.25
+    assert "to_tsquery" in str(session.statements[0])
+
+
+@pytest.mark.asyncio
+async def test_async_sparse_query_with_rank_falls_back_to_tsvector() -> None:
+    """Without BM25 the parent async ts_vector sparse query is used."""
+    store = make_store(use_bm25=False)
+    session = FakeAsyncSession(
+        rows=[FakeRow(1, "aaa", "lorem ipsum", {}, 0.25, "custom")]
+    )
+    store._async_session = lambda: session  # type: ignore[assignment]
+
+    results = await store._async_sparse_query_with_rank("lorem", limit=2)
+
+    assert [result.node_id for result in results] == ["aaa"]
+    assert results[0].similarity == 0.25
+    assert "to_tsquery" in str(session.statements[0])
+
+
+def test_create_extension_creates_pg_search() -> None:
+    """Both the vector and the pg_search extensions are created."""
+    store = make_store()
+    session = FakeSession()
+    store._session = lambda: session  # type: ignore[assignment]
+
+    store._create_extension()
+
+    sql = " ".join(str(statement) for statement in session.statements)
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
+    assert "CREATE EXTENSION IF NOT EXISTS pg_search" in sql
+
+
+def test_create_extension_ignores_missing_pg_search() -> None:
+    """A failing pg_search statement is only logged."""
+    store = make_store()
+    session = FakeSession(
+        error=RuntimeError("pg_search is not available"), error_after=1
+    )
+    store._session = lambda: session  # type: ignore[assignment]
+
+    store._create_extension()
+
+    sql = " ".join(str(statement) for statement in session.statements)
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in sql
+    assert "pg_search" not in sql
+
+
+def test_create_bm25_index() -> None:
+    """The BM25 index statement is issued against the data table."""
+    store = make_store()
+    session = FakeSession()
+    store._session = lambda: session  # type: ignore[assignment]
+
+    store._create_bm25_index()
+
+    assert len(session.statements) == 1
+    sql = str(session.statements[0])
+    assert "USING bm25 (id, text)" in sql
+    assert f"data_{TEST_TABLE_NAME}_bm25_idx" in sql
+    assert f"{TEST_SCHEMA_NAME}.data_{TEST_TABLE_NAME}" in sql
+
+
+def test_create_bm25_index_rolls_back_on_error() -> None:
+    """Failures while creating the BM25 index are re-raised after a rollback."""
+    store = make_store()
+    session = FakeSession(error=RuntimeError("boom"))
+    store._session = lambda: session  # type: ignore[assignment]
+
+    with pytest.raises(RuntimeError):
+        store._create_bm25_index()
+
+    assert session.rolled_back is True
+
+
+def test_initialize_creates_bm25_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Initializing the store runs the BM25 specific setup."""
+    store = make_store()
+    session = FakeSession()
+
+    monkeypatch.setattr(ParadeDBVectorStore, "_connect", fake_connect(session))
+    monkeypatch.setattr(
+        PGVectorStore, "_create_tables_if_not_exists", lambda self: None
+    )
+
+    store._initialize()
+
+    assert store._is_initialized is True
+    sql = " ".join(str(statement) for statement in session.statements)
+    assert "CREATE EXTENSION IF NOT EXISTS pg_search" in sql
+    assert "USING bm25 (id, text)" in sql
+
+
+def test_initialize_ignores_bm25_index_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """BM25 index creation errors are logged unless strict initialization is on."""
+    store = make_store()
+    session = FakeSession()
+
+    monkeypatch.setattr(ParadeDBVectorStore, "_connect", fake_connect(session))
+    monkeypatch.setattr(
+        PGVectorStore, "_create_tables_if_not_exists", lambda self: None
+    )
+    monkeypatch.setattr(ParadeDBVectorStore, "_create_bm25_index", raise_boom)
+
+    store._initialize()
+
+    assert store._is_initialized is True
+
+
+def test_initialize_raises_bm25_index_errors_when_strict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict initialization propagates BM25 index creation errors."""
+    store = ParadeDBVectorStore(
+        connection_string=(
+            "postgresql+psycopg2://postgres:mark90@localhost:5432/test_vector_db"
+        ),
+        async_connection_string=(
+            "postgresql+asyncpg://postgres:mark90@localhost:5432/test_vector_db"
+        ),
+        table_name=TEST_TABLE_NAME,
+        schema_name=TEST_SCHEMA_NAME,
+        hybrid_search=True,
+        use_bm25=True,
+        embed_dim=TEST_EMBED_DIM,
+        initialization_fail_on_error=True,
+    )
+    session = FakeSession()
+
+    monkeypatch.setattr(ParadeDBVectorStore, "_connect", fake_connect(session))
+    monkeypatch.setattr(
+        PGVectorStore, "_create_tables_if_not_exists", lambda self: None
+    )
+    monkeypatch.setattr(ParadeDBVectorStore, "_create_bm25_index", raise_boom)
+
+    with pytest.raises(RuntimeError):
+        store._initialize()
