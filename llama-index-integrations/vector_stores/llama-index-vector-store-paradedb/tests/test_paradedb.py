@@ -17,7 +17,7 @@ from llama_index.vector_stores.postgres.base import PGVectorStore
 PARAMS: Dict[str, Union[str, int]] = {
     "host": "localhost",
     "user": "postgres",
-    "password": "mark90",
+    "password": "postgres",
     "port": 5432,
 }
 TEST_DB = "test_vector_db"
@@ -37,7 +37,7 @@ try:
     conn__.close()
 
     postgres_not_available = False
-except (ImportError, Exception):
+except ImportError:
     postgres_not_available = True
 
 
