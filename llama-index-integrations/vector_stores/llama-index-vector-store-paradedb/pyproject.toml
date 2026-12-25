@@ -37,6 +37,10 @@ dependencies = [
     "llama-index-vector-stores-postgres>=0.7.0,<1.0.0",
 ]
 
+[tool.coverage.run]
+# Test modules are not part of the shipped package, so do not measure them.
+omit = ["*/tests/*", "tests/*"]
+
 [tool.codespell]
 check-filenames = true
 check-hidden = true
