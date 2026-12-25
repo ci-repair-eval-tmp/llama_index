@@ -1,17 +1,22 @@
 import asyncio
-from typing import Any, Dict, Generator, List, Union
+from typing import Any, Dict, Generator, List, Optional, Union
 
 import pytest
+from sqlalchemy.dialects.postgresql import JSON, JSONB
+from sqlalchemy.orm import declarative_base
 from llama_index.core.schema import (
     NodeRelationship,
     RelatedNodeInfo,
     TextNode,
 )
 from llama_index.core.vector_stores.types import (
+    MetadataFilter,
+    MetadataFilters,
     VectorStoreQuery,
     VectorStoreQueryMode,
 )
 from llama_index.vector_stores.paradedb import ParadeDBVectorStore
+from llama_index.vector_stores.paradedb.base import get_bm25_data_model
 from llama_index.vector_stores.postgres.base import PGVectorStore
 
 PARAMS: Dict[str, Union[str, int]] = {
@@ -546,3 +551,366 @@ async def test_bm25_vs_tsvector_different_results(
     
     await pg_tsvector.close()
     await pg_bm25.close()
+
+
+# ---------------------------------------------------------------------------
+# Unit tests that do not require a running ParadeDB/Postgres instance.
+# ---------------------------------------------------------------------------
+
+UNIT_PARAMS: Dict[str, Union[str, int]] = {
+    "host": "localhost",
+    "user": "postgres",
+    "password": "password",
+    "port": 5432,
+}
+
+
+class _FakeResult:
+    def __init__(self, rows: Optional[List[Any]] = None) -> None:
+        self._rows = rows or []
+
+    def all(self) -> List[Any]:
+        return list(self._rows)
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _FakeTransaction:
+    def __enter__(self) -> "_FakeTransaction":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+
+class _FakeAsyncTransaction:
+    async def __aenter__(self) -> "_FakeAsyncTransaction":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+
+class _FakeSession:
+    def __init__(
+        self, rows: Optional[List[Any]] = None, fail_on_execute: Optional[int] = None
+    ) -> None:
+        self.executed: List[Any] = []
+        self._rows = rows or []
+        self._fail_on_execute = fail_on_execute
+
+    def __enter__(self) -> "_FakeSession":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+    def begin(self) -> _FakeTransaction:
+        return _FakeTransaction()
+
+    def execute(self, statement: Any) -> _FakeResult:
+        self.executed.append(statement)
+        if self._fail_on_execute == len(self.executed):
+            raise RuntimeError("execute failed")
+        return _FakeResult(self._rows)
+
+    def commit(self) -> None:
+        pass
+
+    def rollback(self) -> None:
+        pass
+
+    def connection(self) -> Any:
+        return object()
+
+
+class _FakeAsyncSession:
+    def __init__(self, rows: Optional[List[Any]] = None) -> None:
+        self.executed: List[Any] = []
+        self._rows = rows or []
+
+    async def __aenter__(self) -> "_FakeAsyncSession":
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool:
+        return False
+
+    def begin(self) -> _FakeAsyncTransaction:
+        return _FakeAsyncTransaction()
+
+    async def execute(self, statement: Any) -> _FakeResult:
+        self.executed.append(statement)
+        return _FakeResult(self._rows)
+
+
+class _SessionFactory:
+    def __init__(self, session: Any) -> None:
+        self._session = session
+
+    def __call__(self) -> Any:
+        return self._session
+
+
+class _FakeRow:
+    def __init__(self) -> None:
+        self.node_id = "node1"
+        self.text = "lorem ipsum"
+        self.metadata_ = {"key": "value"}
+        self.rank = 1.5
+
+    def _asdict(self) -> Dict[str, Any]:
+        return {
+            "id": 1,
+            "node_id": self.node_id,
+            "text": self.text,
+            "metadata_": self.metadata_,
+            "rank": self.rank,
+            "extra": "value",
+        }
+
+
+def _make_store(**kwargs: Any) -> ParadeDBVectorStore:
+    return ParadeDBVectorStore.from_params(
+        **UNIT_PARAMS,  # type: ignore
+        database="unit_test_db",
+        perform_setup=False,
+        embed_dim=2,
+        **kwargs,
+    )
+
+
+def test_class_name() -> None:
+    assert ParadeDBVectorStore.class_name() == "ParadeDBVectorStore"
+
+
+def test_get_bm25_data_model_columns() -> None:
+    model = get_bm25_data_model(
+        declarative_base(), "unit_test", "paradedb", True, "english", False
+    )
+
+    assert model.__tablename__ == "data_unit_test"
+    assert model.__name__ == "Dataunit_test"
+    assert set(model.__table__.columns.keys()) == {
+        "id",
+        "text",
+        "metadata_",
+        "node_id",
+        "embedding",
+    }
+
+
+def test_get_bm25_data_model_jsonb_and_halfvec() -> None:
+    from pgvector.sqlalchemy import HALFVEC
+
+    model = get_bm25_data_model(
+        declarative_base(),
+        "unit_test",
+        "paradedb",
+        True,
+        "english",
+        False,
+        use_jsonb=True,
+        use_halfvec=True,
+    )
+
+    column_types = {c.name: c.type for c in model.__table__.columns}
+    assert isinstance(column_types["metadata_"], JSONB)
+    assert isinstance(column_types["embedding"], HALFVEC)
+
+
+def test_get_bm25_data_model_default_json() -> None:
+    model = get_bm25_data_model(
+        declarative_base(), "unit_test", "paradedb", True, "english", False
+    )
+    assert isinstance(model.__table__.columns["metadata_"].type, JSON)
+
+
+def test_get_bm25_data_model_indexed_metadata_keys() -> None:
+    model = get_bm25_data_model(
+        declarative_base(),
+        "indices",
+        "paradedb",
+        True,
+        "english",
+        False,
+        indexed_metadata_keys={("author", "text"), ("score", "numeric")},
+    )
+
+    index_names = {index.name for index in model.__table__.indexes}
+    assert "indices_idx_author_text" in index_names
+    assert "indices_idx_score_numeric" in index_names
+
+
+def test_get_bm25_data_model_invalid_metadata_type() -> None:
+    with pytest.raises(ValueError):
+        get_bm25_data_model(
+            declarative_base(),
+            "bad",
+            "paradedb",
+            True,
+            "english",
+            False,
+            indexed_metadata_keys={("author", "unsupported")},
+        )
+
+
+def test_from_params_builds_connection_strings() -> None:
+    store = _make_store()
+
+    assert isinstance(store, ParadeDBVectorStore)
+    assert (
+        store.connection_string
+        == "postgresql+psycopg2://postgres:password@localhost:5432/unit_test_db"
+    )
+    assert (
+        store.async_connection_string
+        == "postgresql+asyncpg://postgres:password@localhost:5432/unit_test_db"
+    )
+    assert store.table_name == "llamaindex"
+    assert store.schema_name == "paradedb"
+    assert store.use_bm25 is True
+    assert store._table_class.__tablename__ == "data_llamaindex"
+
+
+def test_from_params_uses_custom_table_name() -> None:
+    store = _make_store(table_name="MyTable", hybrid_search=True)
+
+    assert store.table_name == "mytable"
+    assert store._table_class.__tablename__ == "data_mytable"
+
+
+def test_build_sparse_query_bm25() -> None:
+    store = _make_store(hybrid_search=True)
+
+    stmt = store._build_sparse_query("Who is the fox?!", 5)
+
+    rendered = str(stmt)
+    assert "paradedb.score(id)" in rendered
+    assert "data_llamaindex" in rendered
+
+    params = stmt.compile().params
+    assert params["query"] == "Who is the fox"
+    assert params["limit"] == 5
+
+
+def test_build_sparse_query_requires_query_str() -> None:
+    store = _make_store()
+
+    with pytest.raises(ValueError):
+        store._build_sparse_query(None, 5)
+
+
+def test_build_sparse_query_with_metadata_filters() -> None:
+    store = _make_store(hybrid_search=True)
+    filters = MetadataFilters(
+        filters=[MetadataFilter(key="source", value="unit-test")]
+    )
+
+    stmt = store._build_sparse_query("fox", 5, filters)
+
+    assert "paradedb.score(id)" in str(stmt)
+
+
+def test_build_sparse_query_delegates_when_bm25_disabled() -> None:
+    store = _make_store(hybrid_search=True)
+    store.use_bm25 = False
+
+    with pytest.raises(ValueError):
+        store._build_sparse_query(None, 5)
+
+
+def test_create_extension_creates_pg_search() -> None:
+    store = _make_store()
+    session = _FakeSession()
+    store._session = _SessionFactory(session)
+
+    store._create_extension()
+
+    executed = [str(statement) for statement in session.executed]
+    assert any("CREATE EXTENSION IF NOT EXISTS vector" in s for s in executed)
+    assert any("CREATE EXTENSION IF NOT EXISTS pg_search" in s for s in executed)
+
+
+def test_create_extension_swallows_pg_search_error() -> None:
+    store = _make_store()
+    session = _FakeSession(fail_on_execute=2)
+    store._session = _SessionFactory(session)
+
+    # The pg_search failure is logged, not raised.
+    store._create_extension()
+
+
+def test_create_bm25_index_executes_statement() -> None:
+    store = _make_store()
+    session = _FakeSession()
+    store._session = _SessionFactory(session)
+
+    store._create_bm25_index()
+
+    executed = [str(statement) for statement in session.executed]
+    assert any("USING bm25" in s for s in executed)
+
+
+def test_create_bm25_index_raises_and_rolls_back() -> None:
+    store = _make_store()
+    session = _FakeSession(fail_on_execute=1)
+    store._session = _SessionFactory(session)
+
+    with pytest.raises(RuntimeError):
+        store._create_bm25_index()
+
+
+def test_initialize_without_setup() -> None:
+    store = _make_store(perform_setup=False)
+
+    store._initialize()
+
+    assert store._is_initialized is True
+    assert store._engine is not None
+
+
+def test_sparse_query_with_rank_returns_rows() -> None:
+    store = _make_store()
+    session = _FakeSession(rows=[_FakeRow()])
+    store._session = _SessionFactory(session)
+
+    result = store._sparse_query_with_rank("fox", 5)
+
+    assert len(result) == 1
+    assert result[0].node_id == "node1"
+    assert result[0].text == "lorem ipsum"
+    assert result[0].metadata == {"key": "value"}
+    assert result[0].custom_fields == {"extra": "value"}
+    assert result[0].similarity == 1.5
+
+
+def test_sparse_query_with_rank_delegates_when_bm25_disabled() -> None:
+    store = _make_store(hybrid_search=True)
+    store.use_bm25 = False
+
+    with pytest.raises(ValueError):
+        store._sparse_query_with_rank(None, 5)
+
+
+@pytest.mark.asyncio
+async def test_async_sparse_query_with_rank_returns_rows() -> None:
+    store = _make_store()
+    session = _FakeAsyncSession(rows=[_FakeRow()])
+    store._async_session = _SessionFactory(session)
+
+    result = await store._async_sparse_query_with_rank("fox", 5)
+
+    assert len(result) == 1
+    assert result[0].node_id == "node1"
+    assert result[0].custom_fields == {"extra": "value"}
+    assert result[0].similarity == 1.5
+
+
+@pytest.mark.asyncio
+async def test_async_sparse_query_with_rank_delegates_when_bm25_disabled() -> None:
+    store = _make_store(hybrid_search=True)
+    store.use_bm25 = False
+
+    with pytest.raises(ValueError):
+        await store._async_sparse_query_with_rank(None, 5)
