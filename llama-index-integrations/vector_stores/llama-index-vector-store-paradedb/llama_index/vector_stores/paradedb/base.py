@@ -213,7 +213,12 @@ class ParadeDBVectorStore(PGVectorStore, BaseModel):
             indexed_metadata_keys=indexed_metadata_keys,
             customize_query_fn=customize_query_fn,
         )
-        
+
+        # ``PGVectorStore.__init__`` re-runs the pydantic initializer with its
+        # own field set, which resets ``use_bm25`` to its default value. Restore
+        # the requested value so that BM25 can be disabled.
+        self.use_bm25 = use_bm25
+
         # Override table model if using BM25
         if self.use_bm25:
             from sqlalchemy.orm import declarative_base
