@@ -32,13 +32,17 @@ try:
     import psycopg2
     import sqlalchemy
     import sqlalchemy.ext.asyncio  # noqa
-
-    conn__ = psycopg2.connect(**PARAMS)  # type: ignore
-    conn__.close()
-
-    postgres_not_available = False
-except (ImportError, Exception):
+except ImportError:
+    # Without the client libraries none of these tests can run.
     postgres_not_available = True
+else:
+    try:
+        conn__ = psycopg2.connect(**PARAMS)  # type: ignore
+        conn__.close()
+        postgres_not_available = False
+    except psycopg2.Error:
+        # No ParadeDB/postgres server is listening for PARAMS.
+        postgres_not_available = True
 
 
 def _get_sample_vector(num: float) -> List[float]:
