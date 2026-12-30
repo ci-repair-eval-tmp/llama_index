@@ -57,6 +57,9 @@ import_path = "llama_index.vector_stores.paradedb"
 [tool.llamahub.class_authors]
 PGVectorStore = "llama-index"
 
+[tool.coverage.run]
+omit = ["tests/*"]
+
 [tool.mypy]
 disallow_untyped_defs = true
 exclude = ["_static", "build", "examples", "notebooks", "venv"]
