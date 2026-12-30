@@ -214,6 +214,10 @@ class ParadeDBVectorStore(PGVectorStore, BaseModel):
             customize_query_fn=customize_query_fn,
         )
         
+        # Pydantic initializes fields again in the parent constructor, so restore
+        # the explicitly requested BM25 setting before building the table model.
+        self.use_bm25 = use_bm25
+
         # Override table model if using BM25
         if self.use_bm25:
             from sqlalchemy.orm import declarative_base
